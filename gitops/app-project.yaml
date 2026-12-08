@@ -13,6 +13,10 @@ spec:
   destinations:
     - namespace: app
       server: https://kubernetes.default.svc
+    - namespace: self-healing
+      server: https://kubernetes.default.svc
+    - namespace: monitoring
+      server: https://kubernetes.default.svc
   namespaceResourceWhitelist:
     - group: "*"
       kind: "*"

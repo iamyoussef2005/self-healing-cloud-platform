@@ -16,6 +16,10 @@ spec:
       labels:
         app.kubernetes.io/name: remediation-engine
         app.kubernetes.io/part-of: self-healing-cloud-platform
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
     spec:
       serviceAccountName: remediation-sa
       automountServiceAccountToken: true
@@ -36,6 +40,8 @@ spec:
           env:
             - name: MAX_REPLICAS
               value: "5"
+            - name: COOLDOWN_SECONDS
+              value: "120"
             - name: TELEGRAM_BOT_TOKEN
               valueFrom:
                 secretKeyRef:

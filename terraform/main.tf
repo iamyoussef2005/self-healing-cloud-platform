@@ -1,9 +1,19 @@
 module "kind_cluster" {
   source = "./modules/kind-cluster"
 
-  cluster_name = var.cluster_name
-  node_image   = var.node_image
-  worker_count = var.worker_count
+  cluster_name  = var.cluster_name
+  node_image    = var.node_image
+  worker_count  = var.worker_count
+  enable_cilium = var.enable_cilium
+}
+
+module "cilium" {
+  count  = var.enable_cilium ? 1 : 0
+  source = "./modules/cilium"
+
+  chart_version = var.cilium_chart_version
+
+  depends_on = [module.kind_cluster]
 }
 
 module "namespaces" {
@@ -11,7 +21,15 @@ module "namespaces" {
 
   namespaces = var.namespaces
 
-  depends_on = [module.kind_cluster]
+  depends_on = [module.kind_cluster, module.cilium]
+}
+
+module "ingress" {
+  source = "./modules/ingress"
+
+  chart_version = var.ingress_nginx_chart_version
+
+  depends_on = [module.namespaces]
 }
 
 module "monitoring" {

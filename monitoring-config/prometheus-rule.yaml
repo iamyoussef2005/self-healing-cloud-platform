@@ -53,3 +53,13 @@ spec:
           annotations:
             summary: "Pod {{ $labels.pod }} is crash-looping"
             description: "Container in pod {{ $labels.namespace }}/{{ $labels.pod }} restarted more than 2 times in the last 5 minutes."
+
+        - alert: RemediationFailuresHigh
+          expr: sum(increase(remediation_actions_total{outcome="remediation_failed"}[5m])) > 0
+          for: 30s
+          labels:
+            severity: warning
+            namespace: self-healing
+          annotations:
+            summary: "Remediation Engine encountered Kubernetes API failures"
+            description: "One or more automated remediation actions failed in the last 5 minutes."

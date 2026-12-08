@@ -13,3 +13,9 @@ variable "worker_count" {
   type        = number
   default     = 2
 }
+
+variable "enable_cilium" {
+  description = "Disable default kindnet CNI so Cilium can be installed."
+  type        = bool
+  default     = false
+}

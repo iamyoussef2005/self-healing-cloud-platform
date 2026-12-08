@@ -15,14 +15,33 @@ spec:
       labels:
         {{- include "demo-app.frontend.selectorLabels" . | nindent 8 }}
     spec:
+      automountServiceAccountToken: false
+      {{- with .Values.frontend.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: frontend
           image: "{{ .Values.frontend.image.repository }}:{{ .Values.frontend.image.tag }}"
           imagePullPolicy: {{ .Values.frontend.image.pullPolicy }}
+          {{- with .Values.frontend.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            - name: BACKEND_HOST
+              value: {{ printf "%s-backend" (include "demo-app.fullname" .) | quote }}
+            - name: BACKEND_PORT
+              value: {{ .Values.backend.service.port | quote }}
           ports:
             - name: http
               containerPort: {{ .Values.frontend.service.port }}
               protocol: TCP
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: nginx-cache
+              mountPath: /var/cache/nginx
           livenessProbe:
             httpGet:
               path: {{ .Values.frontend.probes.liveness.path }}
@@ -41,3 +60,8 @@ spec:
             failureThreshold: {{ .Values.frontend.probes.readiness.failureThreshold }}
           resources:
             {{- toYaml .Values.frontend.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: nginx-cache
+          emptyDir: {}

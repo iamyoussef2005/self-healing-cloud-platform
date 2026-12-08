@@ -1,0 +1,21 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: remediation-engine
+  namespace: self-healing
+  labels:
+    app.kubernetes.io/name: remediation-engine
+    app.kubernetes.io/part-of: self-healing-cloud-platform
+    release: kube-prometheus-stack
+spec:
+  namespaceSelector:
+    matchNames:
+      - self-healing
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: remediation-engine
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s

@@ -1,12 +1,15 @@
 import logging
 import os
-from datetime import datetime, timezone
+import threading
+import time
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from pydantic import BaseModel, Field
 
 logging.basicConfig(
@@ -16,8 +19,28 @@ logging.basicConfig(
 logger = logging.getLogger("remediation-engine")
 
 MAX_REPLICAS = int(os.getenv("MAX_REPLICAS", "5"))
+COOLDOWN_SECONDS = int(os.getenv("COOLDOWN_SECONDS", "120"))
 SCALE_UP_ALERTS = {"HighMemoryUsage", "HighSimulatedMemory", "HighErrorRate"}
 RESTART_ALERTS = {"PodCrashLooping"}
+
+REMEDIATION_ACTIONS = Counter(
+    "remediation_actions_total",
+    "Total remediation evaluations by alertname, action, and outcome",
+    ["alertname", "action", "outcome"],
+)
+REMEDIATION_DURATION = Histogram(
+    "remediation_duration_seconds",
+    "Duration of Kubernetes remediation execution in seconds",
+    ["alertname"],
+)
+TELEGRAM_NOTIFICATIONS = Counter(
+    "telegram_notifications_total",
+    "Incident notifications dispatched by delivery status",
+    ["status"],
+)
+
+_cooldown_lock = threading.Lock()
+_last_remediation_at: dict[tuple[str, str, str], float] = {}
 
 
 class AlertItem(BaseModel):
@@ -36,13 +59,137 @@ class AlertmanagerPayload(BaseModel):
     commonAnnotations: dict[str, str] = Field(default_factory=dict)
 
 
-def get_apps_v1_client() -> client.AppsV1Api:
-    """Initialize a Kubernetes AppsV1Api client (in-cluster with kubeconfig fallback)."""
+def clear_cooldown_cache() -> None:
+    """Clear in-memory remediation cooldown timestamps."""
+    with _cooldown_lock:
+        _last_remediation_at.clear()
+
+
+def _remaining_cooldown(
+    namespace: str,
+    deployment: str,
+    alertname: str,
+    cooldown_seconds: int | None = None,
+) -> float:
+    """Return remaining cooldown seconds if key is active, else 0.0."""
+    window = COOLDOWN_SECONDS if cooldown_seconds is None else cooldown_seconds
+    if window <= 0:
+        return 0.0
+    key = (namespace, deployment, alertname)
+    now = time.monotonic()
+    with _cooldown_lock:
+        last_ts = _last_remediation_at.get(key)
+        if last_ts is None:
+            return 0.0
+        elapsed = now - last_ts
+        if elapsed < window:
+            return round(window - elapsed, 1)
+        return 0.0
+
+
+def _record_cooldown(namespace: str, deployment: str, alertname: str) -> None:
+    """Record timestamp of a completed remediation action."""
+    with _cooldown_lock:
+        _last_remediation_at[(namespace, deployment, alertname)] = time.monotonic()
+
+
+def _load_kube_config() -> None:
+    """Load in-cluster Kubernetes config with local kubeconfig fallback."""
     try:
         config.load_incluster_config()
     except config.ConfigException:
         config.load_kube_config()
+
+
+def get_apps_v1_client() -> client.AppsV1Api:
+    """Initialize a Kubernetes AppsV1Api client."""
+    _load_kube_config()
     return client.AppsV1Api()
+
+
+def get_core_v1_client() -> client.CoreV1Api:
+    """Initialize a Kubernetes CoreV1Api client."""
+    _load_kube_config()
+    return client.CoreV1Api()
+
+
+def calculate_mttr(starts_at: str | None, ends_at: str | None) -> str | None:
+    """Compute human-readable MTTR duration between ISO-8601 timestamps."""
+    if not starts_at or not ends_at:
+        return None
+    try:
+        start_dt = datetime.fromisoformat(starts_at)
+        end_dt = datetime.fromisoformat(ends_at)
+        seconds = max(0, int((end_dt - start_dt).total_seconds()))
+    except ValueError:
+        return None
+
+    minutes, rem = divmod(seconds, 60)
+    if minutes:
+        return f"{minutes}m {rem}s"
+    return f"{rem}s"
+
+
+def collect_crash_diagnostics(
+    apps_v1: client.AppsV1Api,
+    core_v1: client.CoreV1Api | None,
+    namespace: str,
+    deployment_name: str,
+) -> str | None:
+    """Best-effort collection of pod termination reason and previous container logs."""
+    if core_v1 is None:
+        return None
+    try:
+        deployment = apps_v1.read_namespaced_deployment(
+            name=deployment_name,
+            namespace=namespace,
+        )
+        match_labels = (
+            getattr(getattr(getattr(deployment, "spec", None), "selector", None), "match_labels", None)
+            or {"app.kubernetes.io/name": deployment_name}
+        )
+        label_selector = ",".join(f"{k}={v}" for k, v in sorted(match_labels.items()))
+        pod_list = core_v1.list_namespaced_pod(
+            namespace=namespace,
+            label_selector=label_selector,
+        )
+        pods = getattr(pod_list, "items", []) or []
+        if not pods:
+            return None
+
+        target_pod = pods[0]
+        pod_name = target_pod.metadata.name
+        reasons: list[str] = []
+        for cs in getattr(target_pod.status, "container_statuses", None) or []:
+            terminated = getattr(getattr(cs, "last_state", None), "terminated", None)
+            waiting = getattr(getattr(cs, "state", None), "waiting", None)
+            if terminated and terminated.reason:
+                reasons.append(f"{cs.name}={terminated.reason} (exit {terminated.exit_code})")
+            elif waiting and waiting.reason:
+                reasons.append(f"{cs.name}={waiting.reason}")
+
+        log_tail = ""
+        try:
+            raw_logs = core_v1.read_namespaced_pod_log(
+                name=pod_name,
+                namespace=namespace,
+                previous=True,
+                tail_lines=10,
+            )
+            log_tail = (raw_logs or "").strip()
+        except ApiException:
+            log_tail = ""
+
+        parts = [f"Pod: {pod_name}"]
+        if reasons:
+            parts.append("Reason: " + ", ".join(reasons))
+        if log_tail:
+            snippet = " | ".join(line.strip() for line in log_tail.splitlines()[-5:] if line.strip())
+            parts.append(f"LastLogs: {snippet[:300]}")
+        return "; ".join(parts)
+    except (ApiException, AttributeError, TypeError, ValueError) as exc:
+        logger.debug("Unable to collect crash diagnostics for %s/%s: %s", namespace, deployment_name, exc)
+        return None
 
 
 def scale_up_deployment(
@@ -86,11 +233,13 @@ def scale_up_deployment(
 
 def rolling_restart_deployment(
     apps_v1: client.AppsV1Api,
+    core_v1: client.CoreV1Api | None,
     namespace: str,
     deployment_name: str,
 ) -> dict[str, Any]:
-    """Trigger a rolling restart of a Deployment via restartedAt annotation."""
-    restarted_at = datetime.now(timezone.utc).isoformat()
+    """Capture diagnostics and trigger a rolling restart of a Deployment."""
+    diagnostics = collect_crash_diagnostics(apps_v1, core_v1, namespace, deployment_name)
+    restarted_at = datetime.now(UTC).isoformat()
     patch_body = {
         "spec": {
             "template": {
@@ -107,13 +256,16 @@ def rolling_restart_deployment(
         namespace=namespace,
         body=patch_body,
     )
-    return {
+    result: dict[str, Any] = {
         "action": "rolling_restart",
         "namespace": namespace,
         "deployment": deployment_name,
         "restarted_at": restarted_at,
         "detail": f"Triggered rolling restart for {namespace}/{deployment_name}.",
     }
+    if diagnostics:
+        result["diagnostics"] = diagnostics
+    return result
 
 
 def format_incident_report(
@@ -136,6 +288,10 @@ def format_incident_report(
         f"Action: {remediation.get('action')}",
         f"Outcome: {remediation.get('detail')}",
     ]
+    if remediation.get("diagnostics"):
+        lines.append(f"Diagnostics: {remediation['diagnostics']}")
+    if remediation.get("mttr"):
+        lines.append(f"MTTR: {remediation['mttr']}")
     return "\n".join(lines)
 
 
@@ -146,6 +302,7 @@ async def send_telegram_notification(message: str) -> bool:
 
     if not token or not chat_id:
         logger.info("Telegram credentials not configured; logging report to console:\n%s", message)
+        TELEGRAM_NOTIFICATIONS.labels(status="console_fallback").inc()
         return False
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -158,48 +315,98 @@ async def send_telegram_notification(message: str) -> bool:
             response = await client_http.post(url, json=payload)
             response.raise_for_status()
         logger.info("Sent incident report to Telegram chat %s", chat_id)
+        TELEGRAM_NOTIFICATIONS.labels(status="sent").inc()
         return True
     except httpx.HTTPError as exc:
         logger.error("Failed to deliver Telegram notification (%s); fallback report:\n%s", exc, message)
+        TELEGRAM_NOTIFICATIONS.labels(status="failed").inc()
         return False
 
 
-def remediate_alert(alert: AlertItem, apps_v1: client.AppsV1Api | None = None) -> dict[str, Any]:
+def remediate_alert(
+    alert: AlertItem,
+    apps_v1: client.AppsV1Api | None = None,
+    core_v1: client.CoreV1Api | None = None,
+    cooldown_seconds: int | None = None,
+) -> dict[str, Any]:
     """Evaluate a single Alertmanager alert and perform Kubernetes remediation if firing."""
     alertname = alert.labels.get("alertname", "UnknownAlert")
     namespace = alert.labels.get("namespace")
     deployment = alert.labels.get("deployment")
 
+    if alert.status.lower() == "resolved":
+        mttr = calculate_mttr(alert.startsAt, alert.endsAt)
+        detail = f"Alert '{alertname}' resolved" + (f" (MTTR: {mttr})." if mttr else ".")
+        result: dict[str, Any] = {
+            "action": "resolved_no_action",
+            "alertname": alertname,
+            "detail": detail,
+        }
+        if mttr:
+            result["mttr"] = mttr
+        REMEDIATION_ACTIONS.labels(alertname=alertname, action=result["action"], outcome="resolved").inc()
+        return result
+
     if alert.status.lower() != "firing":
-        return {
+        result = {
             "action": "ignored_non_firing",
             "alertname": alertname,
             "detail": f"Alert status is '{alert.status}'; no remediation needed.",
         }
+        REMEDIATION_ACTIONS.labels(alertname=alertname, action=result["action"], outcome="ignored").inc()
+        return result
 
     if not namespace or not deployment:
-        return {
+        result = {
             "action": "skipped_missing_labels",
             "alertname": alertname,
             "detail": "Missing required 'namespace' or 'deployment' label on alert.",
         }
+        REMEDIATION_ACTIONS.labels(alertname=alertname, action=result["action"], outcome="skipped").inc()
+        return result
 
-    k8s_client = apps_v1 or get_apps_v1_client()
-
-    try:
-        if alertname in SCALE_UP_ALERTS:
-            return scale_up_deployment(k8s_client, namespace, deployment)
-        if alertname in RESTART_ALERTS:
-            return rolling_restart_deployment(k8s_client, namespace, deployment)
-        return {
-            "action": "no_automated_playbook",
+    remaining = _remaining_cooldown(namespace, deployment, alertname, cooldown_seconds)
+    if remaining > 0:
+        result = {
+            "action": "skipped_cooldown",
             "alertname": alertname,
             "namespace": namespace,
             "deployment": deployment,
-            "detail": f"No automated remediation playbook configured for '{alertname}'.",
+            "cooldown_remaining_seconds": remaining,
+            "detail": f"Cooldown active for {namespace}/{deployment} ({remaining}s remaining); skipping duplicate remediation.",
         }
+        REMEDIATION_ACTIONS.labels(alertname=alertname, action=result["action"], outcome="skipped").inc()
+        return result
+
+    k8s_apps = apps_v1 or get_apps_v1_client()
+    k8s_core = core_v1
+
+    start_time = time.perf_counter()
+    try:
+        if alertname in SCALE_UP_ALERTS:
+            result = scale_up_deployment(k8s_apps, namespace, deployment)
+            _record_cooldown(namespace, deployment, alertname)
+        elif alertname in RESTART_ALERTS:
+            result = rolling_restart_deployment(k8s_apps, k8s_core, namespace, deployment)
+            _record_cooldown(namespace, deployment, alertname)
+        else:
+            result = {
+                "action": "no_automated_playbook",
+                "alertname": alertname,
+                "namespace": namespace,
+                "deployment": deployment,
+                "detail": f"No automated remediation playbook configured for '{alertname}'.",
+            }
+        outcome = "success" if result["action"] in {"scaled_up", "rolling_restart"} else "noop"
+        REMEDIATION_ACTIONS.labels(alertname=alertname, action=result["action"], outcome=outcome).inc()
+        return result
     except ApiException as exc:
         logger.exception("Kubernetes API error remediating %s/%s", namespace, deployment)
+        REMEDIATION_ACTIONS.labels(
+            alertname=alertname,
+            action="remediation_failed",
+            outcome="remediation_failed",
+        ).inc()
         return {
             "action": "remediation_failed",
             "alertname": alertname,
@@ -207,11 +414,13 @@ def remediate_alert(alert: AlertItem, apps_v1: client.AppsV1Api | None = None) -
             "deployment": deployment,
             "detail": f"Kubernetes API error ({exc.status}): {exc.reason}",
         }
+    finally:
+        REMEDIATION_DURATION.labels(alertname=alertname).observe(time.perf_counter() - start_time)
 
 
 app = FastAPI(
     title="Self-Healing Remediation Engine",
-    version="0.1.0",
+    version="0.2.0",
 )
 
 
@@ -227,36 +436,50 @@ def ready() -> dict[str, str]:
     return {"status": "ready"}
 
 
+@app.get("/metrics", tags=["observability"])
+def metrics() -> Response:
+    """Expose Prometheus metrics for the Remediation Engine."""
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
 @app.post("/webhook", tags=["alertmanager"])
 async def alertmanager_webhook(payload: AlertmanagerPayload) -> dict[str, Any]:
     """Receive Alertmanager webhooks, run Kubernetes remediation, and notify."""
     results: list[dict[str, Any]] = []
     apps_v1: client.AppsV1Api | None = None
+    core_v1: client.CoreV1Api | None = None
 
     for alert in payload.alerts:
         if alert.status.lower() == "firing" and apps_v1 is None:
             try:
                 apps_v1 = get_apps_v1_client()
-            except Exception as exc:
+                core_v1 = get_core_v1_client()
+            except (config.ConfigException, OSError, ApiException) as exc:
                 logger.error("Unable to initialize Kubernetes client: %s", exc)
+                alertname = alert.labels.get("alertname", "UnknownAlert")
                 result = {
                     "action": "k8s_client_error",
-                    "alertname": alert.labels.get("alertname", "UnknownAlert"),
+                    "alertname": alertname,
                     "detail": f"Failed to initialize Kubernetes client: {exc}",
                 }
+                REMEDIATION_ACTIONS.labels(
+                    alertname=alertname,
+                    action="k8s_client_error",
+                    outcome="remediation_failed",
+                ).inc()
                 report = format_incident_report(alert, result)
                 await send_telegram_notification(report)
                 results.append(result)
                 continue
 
-        result = remediate_alert(alert, apps_v1=apps_v1)
+        result = remediate_alert(alert, apps_v1=apps_v1, core_v1=core_v1)
         results.append(result)
 
-        if alert.status.lower() == "firing":
+        if alert.status.lower() in {"firing", "resolved"}:
             report = format_incident_report(alert, result)
             await send_telegram_notification(report)
         else:
-            logger.info("Alert %s resolved; skipping remediation.", alert.labels.get("alertname"))
+            logger.info("Alert %s status '%s'; skipping notification.", alert.labels.get("alertname"), alert.status)
 
     return {
         "status": "processed",

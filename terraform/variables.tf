@@ -33,3 +33,21 @@ variable "argocd_chart_version" {
   type        = string
   default     = "7.7.5"
 }
+
+variable "ingress_nginx_chart_version" {
+  description = "Helm chart version for ingress-nginx."
+  type        = string
+  default     = "4.11.3"
+}
+
+variable "enable_cilium" {
+  description = "Disable default kindnet CNI and install Cilium for NetworkPolicy enforcement."
+  type        = bool
+  default     = false
+}
+
+variable "cilium_chart_version" {
+  description = "Helm chart version for Cilium CNI when enable_cilium is true."
+  type        = string
+  default     = "1.16.4"
+}

@@ -1,8 +1,8 @@
 # Self-Healing Cloud Platform
 
-An end-to-end DevOps / SRE portfolio project demonstrating **GitOps continuous delivery**, **Prometheus-driven observability**, and **automated Kubernetes incident remediation** with strict **Least-Privilege RBAC** and **Telegram incident reporting**.
+An end-to-end DevOps / SRE portfolio project demonstrating **GitOps continuous delivery**, **Prometheus & Grafana observability**, **supply-chain security**, and **automated Kubernetes incident remediation** with **Least-Privilege Cross-Namespace RBAC**, **cooldown guardrails**, **crash-loop diagnostics**, and **MTTR incident reporting**.
 
-When an application pod experiences a simulated memory spike (`app_simulated_memory_mb > 400`), elevated HTTP 5xx error rates (`> 5%`), or container crash loops, Prometheus and Alertmanager automatically route the critical alert to a custom FastAPI **Remediation Engine** that scales or restarts the affected Deployment via the Kubernetes API and dispatches a structured incident report—reducing Mean Time To Recovery (MTTR) without human intervention.
+When an application pod experiences a simulated memory spike (`app_simulated_memory_mb > 400`), elevated HTTP 5xx error rates (`> 5%`), or container crash loops, Prometheus and Alertmanager route the critical alert to a custom FastAPI **Remediation Engine** that scales or restarts the affected Deployment via the Kubernetes API, enriches crash alerts with previous pod logs, prevents flapping via per-target cooldowns, and dispatches structured firing + resolved (MTTR) reports.
 
 ---
 
@@ -10,17 +10,18 @@ When an application pod experiences a simulated memory spike (`app_simulated_mem
 
 ```mermaid
 flowchart LR
-    GitHub["GitHub Repository (main)"] -->|"Push triggers CI/CD"| Actions["GitHub Actions (Test, Trivy Scan, Build)"]
-    Actions -->|"Push signed/tagged images"| GHCR["GitHub Container Registry (ghcr.io)"]
-    Actions -->|"Update charts/demo-app/values.yaml"| GitHub
+    GitHub["GitHub Repository (main)"] -->|"PR / Push triggers CI/CD"| Actions["GitHub Actions (Ruff, pytest, Terraform, kubeconform, Trivy)"]
+    Actions -->|"Push & Cosign Sign"| GHCR["GitHub Container Registry (ghcr.io)"]
+    Actions -->|"Update Helm & Kustomize tags"| GitHub
     GitHub -->|"Auto-Sync & Self-Heal"| ArgoCD["ArgoCD (argocd namespace)"]
-    ArgoCD -->|"Deploy Helm Chart"| App["demo-app Frontend & Backend (app namespace)"]
-    App -->|"Expose /metrics"| Prom["Prometheus (monitoring namespace)"]
+    ArgoCD -->|"Sync Chart, Engine & Monitoring"| App["demo-app Frontend & Backend (app namespace)"]
+    App -->|"Expose /metrics"| Prom["Prometheus & Grafana (monitoring namespace)"]
+    Engine -->|"Expose /metrics"| Prom
     Prom -->|"Evaluate PrometheusRule"| AM["Alertmanager (monitoring namespace)"]
-    AM -->|"POST /webhook (critical alerts)"| Engine["Remediation Engine (self-healing namespace)"]
-    Engine -->|"Scale / Rolling Restart (Least-Privilege RBAC)"| K8sAPI["Kubernetes API Server"]
+    AM -->|"POST /webhook (critical + resolved)"| Engine["Remediation Engine (self-healing namespace)"]
+    Engine -->|"Scale / Restart + Crash Logs (Least-Privilege RBAC)"| K8sAPI["Kubernetes API Server"]
     K8sAPI -->|"Reconcile Pods"| App
-    Engine -->|"Structured Incident Report"| Telegram["Telegram Bot API (or Console Fallback)"]
+    Engine -->|"Firing + Resolved MTTR Report"| Telegram["Telegram Bot API (or Console Fallback)"]
 ```
 
 ---
@@ -29,15 +30,16 @@ flowchart LR
 
 | Layer | Technology | Location |
 | :--- | :--- | :--- |
-| **Application** | FastAPI (`prometheus-fastapi-instrumentator`), Nginx (unprivileged), Docker multi-stage | [`app/backend/`](app/backend/), [`app/frontend/`](app/frontend/) |
+| **Application** | FastAPI (`prometheus-fastapi-instrumentator`), Nginx (unprivileged, env-templated proxy), Docker multi-stage | [`app/backend/`](app/backend/), [`app/frontend/`](app/frontend/) |
 | **Local Development** | Docker Compose | [`docker-compose.yml`](docker-compose.yml) |
-| **Infrastructure as Code** | Terraform (`kind`, `kubernetes`, `helm` providers) | [`terraform/`](terraform/) |
-| **Kubernetes Packaging** | Parameterized Helm v3 chart (Deployments, Services, Ingress, HPA) | [`charts/demo-app/`](charts/demo-app/) |
-| **GitOps Delivery** | ArgoCD `AppProject` & `Application` (`prune: true`, `selfHeal: true`) | [`gitops/`](gitops/) |
-| **Observability & Alerting** | `kube-prometheus-stack`, `PrometheusRule`, `AlertmanagerConfig` | [`monitoring-config/`](monitoring-config/) |
-| **Auto-Remediation** | Python FastAPI + official `kubernetes` client + Telegram Bot API | [`remediation-engine/`](remediation-engine/) |
-| **CI/CD Pipeline** | GitHub Actions (`pytest`, `helm lint`, Trivy scan, GHCR push, GitOps bump) | [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml) |
-| **Verification** | End-to-end chaos & auto-scaling test script | [`scripts/simulate-incident.sh`](scripts/simulate-incident.sh) |
+| **Infrastructure as Code** | Terraform (`kind`, `kubernetes`, `helm` providers: Kind, `ingress-nginx`, optional Cilium CNI, `kube-prometheus-stack`, ArgoCD) | [`terraform/`](terraform/) |
+| **Kubernetes Packaging** | Parameterized Helm v3 chart (hardened `securityContext`, `NetworkPolicy`, `Ingress`, optional HPA) | [`charts/demo-app/`](charts/demo-app/) |
+| **GitOps Delivery** | ArgoCD `AppProject` & `Application`s (`demo-app`, `remediation-engine`, `monitoring-config`) | [`gitops/`](gitops/) |
+| **Observability & Alerting** | `kube-prometheus-stack`, `ServiceMonitor`s, `PrometheusRule`, `AlertmanagerConfig`, provisioned Grafana dashboard | [`monitoring-config/`](monitoring-config/) |
+| **Auto-Remediation** | Python FastAPI + `kubernetes` client + `prometheus-client` + cooldowns + crash diagnostics + Telegram API | [`remediation-engine/`](remediation-engine/) |
+| **CI/CD & Supply Chain** | GitHub Actions (`ruff`, `pytest`, `terraform validate`, `kubeconform`, `trivy image` + `trivy config`, `cosign`, GitOps bump) | [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml) |
+| **Verification** | Multi-scenario chaos & remediation verification script (`memory`, `error`, `crashloop`, `all`) | [`scripts/simulate-incident.sh`](scripts/simulate-incident.sh) |
+| **Engineering Decisions** | Architecture Decision Records (RBAC, webhook vs. operator, MTTR & scaling ownership) | [`docs/adr/`](docs/adr/) |
 
 ---
 
@@ -50,8 +52,6 @@ flowchart LR
 
 ### 1. Run Locally with Docker Compose (Optional)
 
-Verify the FastAPI backend and Nginx dashboard locally before provisioning Kubernetes:
-
 ```bash
 docker compose up --build
 ```
@@ -61,54 +61,60 @@ docker compose up --build
 
 ### 2. Provision the Multi-Node Kubernetes Cluster
 
-Bootstrap the 3-node Kind cluster (`self-healing-cluster`: 1 control-plane, 2 workers), namespaces (`app`, `monitoring`, `argocd`, `self-healing`), `kube-prometheus-stack`, and `argo-cd` using Terraform:
+Bootstrap the 3-node Kind cluster (`self-healing-cluster`: 1 control-plane with `ingress-ready=true`, 2 workers), namespaces (`app`, `monitoring`, `argocd`, `self-healing`), `ingress-nginx`, `kube-prometheus-stack` (with pre-loaded Grafana dashboard), and `argo-cd`:
 
 ```bash
 make infra-up
-```
-
-Inspect cluster nodes, pods, and Helm releases:
-
-```bash
 make status
 ```
 
-### 3. Deploy the Remediation Engine & Alerting Rules
-
-Configure optional Telegram credentials in [`remediation-engine/k8s/secret.yaml`](remediation-engine/k8s/secret.yaml) (if left blank, reports fall back cleanly to structured console logs), build/load the local images into Kind if running offline, and apply the manifests:
+To enable Cilium CNI for kernel-level `NetworkPolicy` enforcement on Kind:
 
 ```bash
-# Load locally built images into Kind (if not pulling from GHCR)
-kind load docker-image self-healing-backend:0.1.0 --name self-healing-cluster
-kind load docker-image self-healing-frontend:0.1.0 --name self-healing-cluster
-kind load docker-image remediation-engine:0.1.0 --name self-healing-cluster
-
-# Deploy Remediation Engine (ServiceAccount, Least-Privilege RBAC, Deployment, Service)
-kubectl apply -f remediation-engine/k8s/ --context kind-self-healing-cluster
-
-# Apply PrometheusRule & AlertmanagerConfig
-kubectl apply -f monitoring-config/ --context kind-self-healing-cluster
+terraform -chdir=terraform apply -var="enable_cilium=true" -auto-approve
 ```
 
-### 4. Bootstrap GitOps with ArgoCD
+### 3. Build, Load, and Deploy Locally (or Bootstrap GitOps)
 
-Update `spec.source.repoURL` in [`gitops/demo-app-application.yaml`](gitops/demo-app-application.yaml) to point to your repository, then bootstrap ArgoCD:
+For local offline Kind testing without pushing to GHCR:
+
+```bash
+make build-local
+make load-kind
+make deploy-local
+```
+
+Or to bootstrap full ArgoCD GitOps reconciliation (update `repoURL` in [`gitops/`](gitops/) if using a fork):
 
 ```bash
 make gitops-apply
 ```
 
-### 5. Simulate an Incident & Verify Auto-Healing
+### 4. Access Grafana & Simulate Incidents
 
-Run the end-to-end verification script to port-forward the backend, trigger `/chaos/memory` above the `400 MB` threshold, tail `remediation-engine` logs, and confirm Kubernetes scales up `demo-app-backend` automatically:
+Open the provisioned **Self-Healing Cloud Platform** Grafana dashboard:
 
 ```bash
-./scripts/simulate-incident.sh
+kubectl -n monitoring port-forward svc/kube-prometheus-stack-grafana 3000:80
 ```
 
-### 6. Tear Down Infrastructure
+Run automated chaos verification scenarios:
 
 ```bash
+# Memory spike (>400 MB -> scale-up + resolved MTTR report)
+./scripts/simulate-incident.sh --scenario memory
+
+# HTTP 5xx error burst (>5% -> scale-up)
+./scripts/simulate-incident.sh --scenario error
+
+# PodCrashLooping webhook -> diagnostics capture + rolling restart
+./scripts/simulate-incident.sh --scenario crashloop
+```
+
+### 5. Run Tests & Tear Down
+
+```bash
+make test
 make infra-down
 ```
 
@@ -116,15 +122,23 @@ make infra-down
 
 ## Key Engineering Decisions
 
-### 1. Strict Least-Privilege RBAC & Pod Hardening
-- The Remediation Engine runs inside the `self-healing` namespace under a dedicated `ServiceAccount` (`remediation-sa`), isolated from the `app` workload namespace.
-- Rather than using a cluster-wide `ClusterRole`, [`remediation-engine/k8s/rbac.yaml`](remediation-engine/k8s/rbac.yaml) defines a namespaced `Role` scoped **exclusively to the `app` namespace**, granting only `get`, `list`, `watch`, `patch`, and `update` on `deployments` and `pods` (bound cross-namespace via a `RoleBinding` in `app`).
-- All custom containers (`app/backend`, `app/frontend`, `remediation-engine`) use multi-stage slim/alpine Docker builds running as non-root `appuser`, and the Kubernetes `Deployment` enforces `runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, and `RuntimeDefault` seccomp.
+### 1. Strict Least-Privilege RBAC & Pod Security Hardening
+- The Remediation Engine runs inside `self-healing` under `remediation-sa`, isolated from `app`.
+- Rather than a cluster-wide `ClusterRole`, [`remediation-engine/k8s/rbac.yaml`](remediation-engine/k8s/rbac.yaml) binds a namespaced `Role` exclusively inside `app` (`deployments` and `pods` mutations, plus read-only `pods/log` and `events` for crash-loop root-cause capture).
+- Every container (`backend`, `frontend`, `remediation-engine`) runs as UID/GID `10001` with `runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `RuntimeDefault` seccomp, and `NetworkPolicy` isolation.
 
-### 2. GitOps Drift Prevention & Automated Rollouts
-- [`gitops/demo-app-application.yaml`](gitops/demo-app-application.yaml) configures ArgoCD with `automated` sync (`prune: true`, `selfHeal: true`) and exponential backoff retries (`limit: 5`), ensuring manual `kubectl` edits or configuration drift in the cluster are automatically reverted to the declarative Git state.
-- The CI/CD workflow ([`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml)) gates image pushes behind unit tests (`pytest`), chart validation (`helm lint`), and Trivy vulnerability scanning (`CRITICAL`/`HIGH`), then commits updated image tags back to [`charts/demo-app/values.yaml`](charts/demo-app/values.yaml) (`[skip ci]`) so ArgoCD performs zero-downtime rolling updates.
+### 2. MTTR Latency Budget & Scaling Ownership
+- **Detection-to-action budget**: `15s` Prometheus scrape interval + `30s` `PrometheusRule` `for` window + `10s` Alertmanager `groupWait` = **~55–70s** target remediation time without flapping.
+- **Guardrailed Remediation Engine**: Enforces `MAX_REPLICAS=5`, a per-target `COOLDOWN_SECONDS=120` deduplication window, `PodCrashLooping` previous-log diagnostics, `/metrics` self-instrumentation, and `resolved` MTTR reporting.
+- **GitOps Drift vs. Auto-Scaling**: [`gitops/demo-app-application.yaml`](gitops/demo-app-application.yaml) uses `RespectIgnoreDifferences=true` on `/spec/replicas` so ArgoCD self-heals images and security config without reverting Remediation Engine scale-ups.
 
-### 3. Automated MTTR (Mean Time To Recovery) Reduction
-- **Metrics to Action in Seconds**: `app/backend` exports real-time HTTP metrics and `app_simulated_memory_mb` via `prometheus-fastapi-instrumentator`. [`monitoring-config/prometheus-rule.yaml`](monitoring-config/prometheus-rule.yaml) evaluates `HighSimulatedMemory`, `HighErrorRate`, and `PodCrashLooping` over `30s` windows, and [`monitoring-config/alertmanager-config.yaml`](monitoring-config/alertmanager-config.yaml) routes `critical` alerts from `app` directly to `remediation-engine`.
-- **Guardrailed Remediation**: Scaling actions enforce a hard ceiling (`MAX_REPLICAS=5`) to prevent runaway resource exhaustion during cascading failures, while crash-looping workloads trigger targeted rolling restarts and emit structured incident summaries to Telegram (with automatic console logging fallback).
+### 3. Architecture Decision Records (ADRs)
+- [ADR-001: Cross-Namespace Least-Privilege RBAC Over ClusterRole](docs/adr/001-least-privilege-cross-namespace-rbac.md)
+- [ADR-002: Alertmanager Webhook Engine Over Custom Kubernetes Operator](docs/adr/002-webhook-remediation-vs-operator.md)
+- [ADR-003: MTTR Latency Budget & Scaling Ownership](docs/adr/003-mttr-tuning-and-scaling-ownership.md)
+
+---
+
+## Demo & Screenshots
+
+> Add real captures from your Kind run under `docs/images/` (Grafana dashboard spike/recovery, ArgoCD `Synced / Healthy` view, and Telegram incident + MTTR resolution message) to showcase the live self-healing loop.

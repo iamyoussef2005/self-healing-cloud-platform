@@ -1,11 +1,18 @@
 resource "kind_cluster" "this" {
   name           = var.cluster_name
   node_image     = var.node_image
-  wait_for_ready = true
+  wait_for_ready = !var.enable_cilium
 
   kind_config {
     kind        = "Cluster"
     api_version = "kind.x-k8s.io/v1alpha4"
+
+    dynamic "networking" {
+      for_each = var.enable_cilium ? [1] : []
+      content {
+        disable_default_cni = true
+      }
+    }
 
     node {
       role = "control-plane"

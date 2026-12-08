@@ -12,6 +12,13 @@ resource "helm_release" "kube_prometheus_stack" {
     yamlencode({
       alertmanager = {
         enabled = true
+        alertmanagerSpec = {
+          alertmanagerConfigSelector          = {}
+          alertmanagerConfigNamespaceSelector = {}
+          alertmanagerConfigMatcherStrategy = {
+            type = "None"
+          }
+        }
       }
       prometheus = {
         prometheusSpec = {
@@ -22,7 +29,34 @@ resource "helm_release" "kube_prometheus_stack" {
       }
       grafana = {
         enabled = true
+        sidecar = {
+          dashboards = {
+            enabled         = true
+            label           = "grafana_dashboard"
+            labelValue      = "1"
+            searchNamespace = "ALL"
+          }
+        }
       }
     })
   ]
+}
+
+resource "kubernetes_config_map" "self_healing_dashboard" {
+  metadata {
+    name      = "self-healing-platform-dashboard"
+    namespace = var.namespace
+
+    labels = {
+      grafana_dashboard              = "1"
+      "app.kubernetes.io/part-of"    = "self-healing-cloud-platform"
+      "app.kubernetes.io/managed-by" = "terraform"
+    }
+  }
+
+  data = {
+    "self-healing-dashboard.json" = file("${path.module}/../../../monitoring-config/dashboards/self-healing-dashboard.json")
+  }
+
+  depends_on = [helm_release.kube_prometheus_stack]
 }

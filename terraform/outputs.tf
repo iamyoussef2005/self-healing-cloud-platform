@@ -27,3 +27,8 @@ output "argocd_release" {
   description = "Helm release name for Argo CD."
   value       = module.argocd.release_name
 }
+
+output "ingress_release" {
+  description = "Helm release name for ingress-nginx."
+  value       = module.ingress.release_name
+}

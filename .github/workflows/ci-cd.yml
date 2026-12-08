@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -13,7 +16,7 @@ env:
 
 jobs:
   test:
-    name: Test & Lint
+    name: Test, Lint & Validate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -24,10 +27,14 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install backend test dependencies
+      - name: Install Python linters & backend test dependencies
         run: |
           python -m pip install --upgrade pip
+          pip install ruff
           pip install -r app/backend/requirements.txt
+
+      - name: Lint Python code with Ruff
+        run: ruff check app/backend remediation-engine
 
       - name: Run backend pytest suite
         working-directory: app/backend
@@ -40,14 +47,38 @@ jobs:
         working-directory: remediation-engine
         run: pytest -v
 
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+
+      - name: Check Terraform formatting and validate
+        run: |
+          terraform fmt -check -recursive terraform/
+          terraform -chdir=terraform init -backend=false
+          terraform -chdir=terraform validate
+
       - name: Set up Helm
         uses: azure/setup-helm@v4
 
-      - name: Lint Helm chart
-        run: helm lint charts/demo-app
+      - name: Lint & validate Helm chart and Kustomize manifests
+        run: |
+          helm lint charts/demo-app
+          curl -sSfL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar xz kubeconform
+          helm template demo-app charts/demo-app | ./kubeconform -strict -ignore-missing-schemas -summary
+          kubectl kustomize remediation-engine/k8s | ./kubeconform -strict -ignore-missing-schemas -summary
+
+      - name: Scan IaC & Kubernetes manifests with Trivy Config
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: config
+          scan-ref: .
+          format: table
+          exit-code: "1"
+          severity: CRITICAL,HIGH
 
   security-scan:
-    name: Build & Trivy Scan (${{ matrix.service }})
+    name: Build & Trivy Image Scan (${{ matrix.service }})
     runs-on: ubuntu-latest
     needs: test
     strategy:
@@ -85,12 +116,14 @@ jobs:
           severity: CRITICAL,HIGH
 
   build-and-push:
-    name: Build & Push (${{ matrix.service }})
+    name: Build, Push & Sign (${{ matrix.service }})
     runs-on: ubuntu-latest
     needs: security-scan
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: read
       packages: write
+      id-token: write
     strategy:
       fail-fast: true
       matrix:
@@ -120,6 +153,7 @@ jobs:
         run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Build and push Docker image
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
@@ -130,10 +164,19 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.service }}
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
 
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign container image with keyless Cosign OIDC
+        env:
+          IMAGE_REF: ${{ env.REGISTRY }}/${{ steps.meta.outputs.owner }}/${{ matrix.service }}@${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE_REF}"
+
   gitops-update:
-    name: Update GitOps Helm Values
+    name: Update GitOps Manifests
     runs-on: ubuntu-latest
     needs: build-and-push
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: write
     steps:
@@ -142,7 +185,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Update image repositories and tags in charts/demo-app/values.yaml
+      - name: Update image repositories and tags in Helm values & Kustomization
         env:
           IMAGE_TAG: ${{ github.sha }}
           REPO_OWNER: ${{ github.repository_owner }}
@@ -154,15 +197,19 @@ jobs:
             .frontend.image.repository = \"${REGISTRY}/${OWNER_LC}/self-healing-frontend\" |
             .frontend.image.tag = \"${IMAGE_TAG}\"
           " charts/demo-app/values.yaml
+          yq -i "
+            .images[0].newName = \"${REGISTRY}/${OWNER_LC}/remediation-engine\" |
+            .images[0].newTag = \"${IMAGE_TAG}\"
+          " remediation-engine/k8s/kustomization.yaml
 
-      - name: Commit and push updated values.yaml
+      - name: Commit and push updated GitOps manifests
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git diff --quiet charts/demo-app/values.yaml; then
-            echo "No changes to charts/demo-app/values.yaml"
+          if git diff --quiet charts/demo-app/values.yaml remediation-engine/k8s/kustomization.yaml; then
+            echo "No changes to GitOps manifests"
             exit 0
           fi
-          git add charts/demo-app/values.yaml
-          git commit -m "chore(gitops): update demo-app image tags to ${GITHUB_SHA} [skip ci]"
+          git add charts/demo-app/values.yaml remediation-engine/k8s/kustomization.yaml
+          git commit -m "chore(gitops): update platform image tags to ${GITHUB_SHA} [skip ci]"
           git push origin main
